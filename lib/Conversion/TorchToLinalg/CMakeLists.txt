@@ -5,6 +5,7 @@ add_mlir_conversion_library(TorchMLIRTorchToLinalg
   Pooling.cpp
   Random.cpp
   Reduction.cpp
+  Sharding.cpp
   TensorConstructors.cpp
   TensorScalarInterop.cpp
   TorchToLinalg.cpp
@@ -22,6 +23,7 @@ add_mlir_conversion_library(TorchMLIRTorchToLinalg
   MLIRPass
   MLIRLinalgDialect
   MLIRMathDialect
+  MLIRShardDialect
   TorchMLIRTorchDialect
 )
 

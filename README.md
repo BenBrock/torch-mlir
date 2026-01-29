@@ -83,7 +83,8 @@ torch-mlir prediction
 ## DTensor (experimental)
 
 Torch-MLIR can import PyTorch programs that use DTensor and represent sharding
-using the MLIR `shard` dialect. This is currently limited to:
+using a Torch-MLIR `torch.shard` annotation that can later be lowered to the
+MLIR `shard` dialect. This is currently limited to:
 
 * **Shard placements only** (no Replicate or Partial)
 * **Static sizes on sharded dimensions**
@@ -107,7 +108,7 @@ class M(torch.nn.Module):
         return x + x
 
 mlir = fx.export_and_import(M(), dt, output_type=OutputType.RAW)
-print(mlir)  # includes shard.grid, shard.sharding, shard.shard
+print(mlir)  # includes torch.shard annotations
 ```
 
 ## Repository Layout

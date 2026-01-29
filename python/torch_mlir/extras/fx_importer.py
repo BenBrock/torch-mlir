@@ -107,9 +107,11 @@ from ..ir import (
     AffineModExpr,
     AffineMulExpr,
     AffineSymbolExpr,
+    ArrayAttr,
     Attribute,
     Block,
     Context,
+    DenseI64ArrayAttr,
     DenseElementsAttr,
     DenseResourceElementsAttr,
     FlatSymbolRefAttr,
@@ -545,9 +547,6 @@ class FxImporter:
         "symbol_table",
         "_graph_module_to_func_name",
         "_func_name_counter",
-        "_dtensor_grid_by_key",
-        "_dtensor_grid_count",
-        "_dtensor_split_axes_attr_cache",
     ]
 
     def __init__(
@@ -579,68 +578,6 @@ class FxImporter:
         self._graph_module_to_func_name: Dict[int, str] = {}
         # Handles collision of function names in the same module
         self._func_name_counter: int = 0
-        # DTensor -> shard metadata.
-        self._dtensor_grid_by_key: Dict[Tuple[Any, ...], str] = {}
-        self._dtensor_grid_count: int = 0
-        self._dtensor_split_axes_attr_cache: Dict[
-            Tuple[int, Tuple[Tuple[int, ...], ...]], Attribute
-        ] = {}
-
-    def _dtensor_mesh_key(self, mesh) -> Tuple[Any, ...]:
-        try:
-            device_type = getattr(mesh, "device_type", None)
-            shape = tuple(mesh.shape)
-            mesh_ids = tuple(mesh.mesh.flatten().tolist())
-            return (device_type, shape, mesh_ids)
-        except Exception:
-            return (id(mesh),)
-
-    def _get_or_create_dtensor_grid(self, mesh) -> str:
-        # Ensure shard dialect is loaded.
-        self._c.dialects["shard"]
-        key = self._dtensor_mesh_key(mesh)
-        sym_name = self._dtensor_grid_by_key.get(key)
-        if sym_name is not None:
-            return sym_name
-
-        sym_name = f"dtensor_grid_{self._dtensor_grid_count}"
-        self._dtensor_grid_count += 1
-
-        shape = tuple(mesh.shape)
-        shape_asm = "x".join(str(int(d)) for d in shape)
-        grid_op = Operation.parse(
-            f"shard.grid @{sym_name}(shape = {shape_asm})", context=self._c
-        )
-        self._m.body.append(grid_op)
-        self._dtensor_grid_by_key[key] = sym_name
-        return sym_name
-
-    def _get_dtensor_split_axes_attr(
-        self, split_axes: List[List[int]], mesh_rank: int
-    ) -> Attribute:
-        key = (mesh_rank, tuple(tuple(a) for a in split_axes))
-        cached = self._dtensor_split_axes_attr_cache.get(key)
-        if cached is not None:
-            return cached
-
-        # Build a small dummy module to parse a valid GridAxesArrayAttr.
-        split_axes_asm = (
-            "["
-            + ", ".join("[" + ", ".join(str(a) for a in axes) + "]" for axes in split_axes)
-            + "]"
-        )
-        grid_shape_asm = "x".join(["1"] * mesh_rank)
-        text = (
-            "module {\n"
-            f"  shard.grid @grid(shape = {grid_shape_asm})\n"
-            f"  %s = shard.sharding @grid split_axes = {split_axes_asm} : !shard.sharding\n"
-            "}\n"
-        )
-        dummy = Module.parse(text, context=self._c)
-        sharding_op = dummy.body.operations[1].operation
-        split_axes_attr = sharding_op.attributes["split_axes"]
-        self._dtensor_split_axes_attr_cache[key] = split_axes_attr
-        return split_axes_attr
 
     def _config_check(self):
         for dname in REQUIRED_DIALCTS:
@@ -1451,7 +1388,6 @@ class GraphNodeImporter:
         "_multi_result_nodes",
         "_unpack_list_values",
         "fx_importer",
-        "_dtensor_sharding_count",
     ]
 
     def __init__(
@@ -1479,7 +1415,6 @@ class GraphNodeImporter:
         # prim.ListUnpack.  Cache the result of these nodes so that it only
         # unpacks once instead of every time that getitem is used
         self._unpack_list_values: Dict[torch_fx.Node, Tuple[Value]] = {}
-        self._dtensor_sharding_count: int = 0
 
     def _get_dtensor_val(self, node: Node):
         val = node.meta.get("dtensor_spec", node.meta.get("val"))
@@ -1491,7 +1426,7 @@ class GraphNodeImporter:
 
     def _compute_dtensor_split_axes(
         self, node: Node, dtensor_val, shape: Sequence[Any]
-    ) -> Tuple[List[List[int]], int]:
+    ) -> Tuple[Tuple[int, ...], List[List[int]]]:
         mesh = dtensor_val.device_mesh
         try:
             mesh_shape = tuple(mesh.shape)
@@ -1539,31 +1474,7 @@ class GraphNodeImporter:
                     f"is not divisible by mesh axis {axis} size {mesh_dim}."
                 )
             split_axes[dim].append(axis)
-        return split_axes, mesh_rank
-
-    def _create_dtensor_sharding(self, loc: Location, node: Node, dtensor_val) -> Value:
-        mesh = dtensor_val.device_mesh
-        sym_name = self.fx_importer._get_or_create_dtensor_grid(mesh)
-        tensor_meta = node.meta.get("tensor_meta")
-        if tensor_meta is None:
-            raise NotImplementedError("DTensor requires tensor_meta in FX node.")
-        shape = list(tensor_meta.shape)
-        split_axes, mesh_rank = self._compute_dtensor_split_axes(node, dtensor_val, shape)
-        split_axes_attr = self.fx_importer._get_dtensor_split_axes_attr(
-            split_axes, mesh_rank
-        )
-        sharding_type = IrType.parse("!shard.sharding", context=self._c)
-        with loc, InsertionPoint(self._b):
-            op = Operation.create(
-                "shard.sharding",
-                results=[sharding_type],
-                attributes={
-                    "grid": FlatSymbolRefAttr.get(sym_name, context=self._c),
-                    "split_axes": split_axes_attr,
-                },
-                loc=loc,
-            )
-        return op.result
+        return mesh_shape, split_axes
 
     def _annotate_dtensor_value(
         self,
@@ -1576,17 +1487,28 @@ class GraphNodeImporter:
         dtensor_val = self._get_dtensor_val(node)
         if dtensor_val is None:
             return value
-        sharding = self._create_dtensor_sharding(loc, node, dtensor_val)
-        attributes = (
-            {"annotate_for_users": UnitAttr.get(context=self._c)}
-            if annotate_for_users
-            else None
+        tensor_meta = node.meta.get("tensor_meta")
+        if tensor_meta is None:
+            raise NotImplementedError("DTensor requires tensor_meta in FX node.")
+        shape = list(tensor_meta.shape)
+        mesh_shape, split_axes = self._compute_dtensor_split_axes(
+            node, dtensor_val, shape
         )
+        mesh_shape_attr = DenseI64ArrayAttr.get([int(d) for d in mesh_shape])
+        split_axes_attr = ArrayAttr.get(
+            [DenseI64ArrayAttr.get([int(a) for a in axes]) for axes in split_axes]
+        )
+        attributes = {
+            "mesh_shape": mesh_shape_attr,
+            "split_axes": split_axes_attr,
+        }
+        if annotate_for_users:
+            attributes["annotate_for_users"] = UnitAttr.get(context=self._c)
         with loc, InsertionPoint(self._b):
             shard_op = Operation.create(
-                "shard.shard",
+                "torch.shard",
                 results=[value.type],
-                operands=[value, sharding],
+                operands=[value],
                 attributes=attributes,
                 loc=loc,
             )
