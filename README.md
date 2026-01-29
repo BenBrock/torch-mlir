@@ -80,6 +80,36 @@ torch-mlir prediction
 [('Labrador retriever', 70.6567153930664), ('golden retriever', 4.988325119018555), ('Saluki, gazelle hound', 4.477458477020264)]
 ```
 
+## DTensor (experimental)
+
+Torch-MLIR can import PyTorch programs that use DTensor and represent sharding
+using the MLIR `shard` dialect. This is currently limited to:
+
+* **Shard placements only** (no Replicate or Partial)
+* **Static sizes on sharded dimensions**
+* **Simple elementwise programs** (no resharding or collectives are inserted)
+* **RAW output only** (no lowering past the initial import)
+
+Example:
+```python
+import torch
+import torch.distributed as dist
+from torch.distributed._tensor import DTensor, DeviceMesh, Shard
+from torch_mlir import fx
+from torch_mlir.compiler_utils import OutputType
+
+dist.init_process_group("gloo", rank=0, world_size=1)
+mesh = DeviceMesh("cpu", [0])
+dt = DTensor.from_local(torch.randn(4, 2), mesh, [Shard(0)])
+
+class M(torch.nn.Module):
+    def forward(self, x):
+        return x + x
+
+mlir = fx.export_and_import(M(), dt, output_type=OutputType.RAW)
+print(mlir)  # includes shard.grid, shard.sharding, shard.shard
+```
+
 ## Repository Layout
 
 The project follows the conventions of typical MLIR-based projects:
