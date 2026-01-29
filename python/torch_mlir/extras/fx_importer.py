@@ -39,6 +39,12 @@ import torch
 import torch.export
 import torch.fx as torch_fx
 from torch.fx.passes.shape_prop import TensorMetadata
+try:
+    from torch.distributed._tensor import DTensor as TorchDTensor
+    from torch.distributed._tensor import Shard as TorchShard
+except Exception:
+    TorchDTensor = None
+    TorchShard = None
 
 from torch import (
     dtype as TorchDtype,
@@ -101,9 +107,11 @@ from ..ir import (
     AffineModExpr,
     AffineMulExpr,
     AffineSymbolExpr,
+    ArrayAttr,
     Attribute,
     Block,
     Context,
+    DenseI64ArrayAttr,
     DenseElementsAttr,
     DenseResourceElementsAttr,
     FlatSymbolRefAttr,
@@ -1408,6 +1416,104 @@ class GraphNodeImporter:
         # unpacks once instead of every time that getitem is used
         self._unpack_list_values: Dict[torch_fx.Node, Tuple[Value]] = {}
 
+    def _get_dtensor_val(self, node: Node):
+        val = node.meta.get("dtensor_spec", node.meta.get("val"))
+        if TorchDTensor is None:
+            return None
+        if isinstance(val, TorchDTensor):
+            return val
+        return None
+
+    def _compute_dtensor_split_axes(
+        self, node: Node, dtensor_val, shape: Sequence[Any]
+    ) -> Tuple[Tuple[int, ...], List[List[int]]]:
+        mesh = dtensor_val.device_mesh
+        try:
+            mesh_shape = tuple(mesh.shape)
+        except Exception as e:
+            raise NotImplementedError(
+                f"DTensor mesh shape is not available: {e}"
+            ) from e
+        mesh_rank = len(mesh_shape)
+        placements = list(dtensor_val.placements)
+        if len(placements) != mesh_rank:
+            raise NotImplementedError(
+                f"DTensor placements ({len(placements)}) do not match mesh rank ({mesh_rank})"
+            )
+        rank = len(shape)
+        split_axes: List[List[int]] = [[] for _ in range(rank)]
+        for axis, placement in enumerate(placements):
+            if TorchShard is None or not isinstance(placement, TorchShard):
+                raise NotImplementedError(
+                    f"DTensor placement {placement} is not supported. "
+                    "Only Shard placements are supported."
+                )
+            dim = placement.dim
+            if dim is None:
+                raise NotImplementedError("DTensor Shard(dim=None) is not supported.")
+            if dim < 0:
+                dim = dim + rank
+            if dim < 0 or dim >= rank:
+                raise NotImplementedError(
+                    f"DTensor sharding dim {placement.dim} is out of range for rank {rank}"
+                )
+            if axis in split_axes[dim]:
+                raise NotImplementedError(
+                    f"DTensor sharding for dim {dim} is mapped multiple times."
+                )
+            dim_size = shape[dim]
+            if is_symbolic(dim_size):
+                raise NotImplementedError(
+                    "DTensor sharding requires static sizes on sharded dims."
+                )
+            dim_size = int(dim_size)
+            mesh_dim = int(mesh_shape[axis])
+            if mesh_dim <= 0 or dim_size % mesh_dim != 0:
+                raise NotImplementedError(
+                    f"DTensor sharding dim {dim} size {dim_size} "
+                    f"is not divisible by mesh axis {axis} size {mesh_dim}."
+                )
+            split_axes[dim].append(axis)
+        return mesh_shape, split_axes
+
+    def _annotate_dtensor_value(
+        self,
+        loc: Location,
+        node: Node,
+        value: Value,
+        *,
+        annotate_for_users: bool,
+    ) -> Value:
+        dtensor_val = self._get_dtensor_val(node)
+        if dtensor_val is None:
+            return value
+        tensor_meta = node.meta.get("tensor_meta")
+        if tensor_meta is None:
+            raise NotImplementedError("DTensor requires tensor_meta in FX node.")
+        shape = list(tensor_meta.shape)
+        mesh_shape, split_axes = self._compute_dtensor_split_axes(
+            node, dtensor_val, shape
+        )
+        mesh_shape_attr = DenseI64ArrayAttr.get([int(d) for d in mesh_shape])
+        split_axes_attr = ArrayAttr.get(
+            [DenseI64ArrayAttr.get([int(a) for a in axes]) for axes in split_axes]
+        )
+        attributes = {
+            "mesh_shape": mesh_shape_attr,
+            "split_axes": split_axes_attr,
+        }
+        if annotate_for_users:
+            attributes["annotate_for_users"] = UnitAttr.get(context=self._c)
+        with loc, InsertionPoint(self._b):
+            shard_op = Operation.create(
+                "torch.shard",
+                results=[value.type],
+                operands=[value],
+                attributes=attributes,
+                loc=loc,
+            )
+        return shard_op.result
+
     def bind_node_value(
         self,
         node: Node,
@@ -1579,7 +1685,11 @@ class GraphNodeImporter:
                 if op == "placeholder" and not skip_placeholders_outputs:
                     # Associate the placeholder node with corresponding block
                     # argument.
-                    self.bind_node_value(node, self._b.arguments[num_placeholders])
+                    arg_value = self._b.arguments[num_placeholders]
+                    arg_value = self._annotate_dtensor_value(
+                        loc, node, arg_value, annotate_for_users=True
+                    )
+                    self.bind_node_value(node, arg_value)
                     num_placeholders += 1
                 elif op == "call_function":
                     target = node.target
@@ -2114,8 +2224,18 @@ class GraphNodeImporter:
         )
 
         # Record value mapping.
-        for i, value in enumerate(operation.results):
-            self.bind_node_value(node, value, i)
+        if self._get_dtensor_val(node) is not None:
+            if len(operation.results) != 1:
+                raise NotImplementedError(
+                    "DTensor results with multiple outputs are not supported."
+                )
+            value = self._annotate_dtensor_value(
+                loc, node, operation.results[0], annotate_for_users=False
+            )
+            self.bind_node_value(node, value, 0)
+        else:
+            for i, value in enumerate(operation.results):
+                self.bind_node_value(node, value, i)
 
     def _import_shape_symbols_with_guards(
         self, loc: Location, symbolic_guards: Dict[str, RangeConstraint]

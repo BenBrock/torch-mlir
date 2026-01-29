@@ -1062,6 +1062,51 @@ def Torch_CopyToValueTensorOp : Torch_Op<"copy.to_vtensor", [
   let hasVerifier = 1;
 }
 
+//===----------------------------------------------------------------------===//
+// DTensor sharding annotations.
+//===----------------------------------------------------------------------===//
+
+def Torch_ShardOp : Torch_Op<"shard", [
+    Pure,
+    AllTypesMatch<["result", "input"]>
+  ]> {
+  let summary = "Annotate sharding for a torch tensor using DTensor-style axes";
+  let description = [{
+    This op records sharding metadata for a Torch tensor in a form aligned
+    with DTensor placement semantics. It is intended to be lowered later
+    to the `shard` dialect once values have been converted to builtin
+    tensor types.
+
+    The `mesh_shape` attribute specifies the device mesh shape, and the
+    `split_axes` attribute specifies, per tensor dimension, the list of mesh
+    axes used to shard that dimension.
+
+    Example:
+    ```
+    %0 = torch.shard %arg0 mesh = [1] split_axes = [array<i64: 0>, array<i64>] :
+         !torch.vtensor<[4,2],f32>
+    ```
+  }];
+
+  let arguments = (ins
+    AnyTorchTensorType:$input,
+    DenseI64ArrayAttr:$mesh_shape,
+    ArrayAttr:$split_axes,
+    OptionalAttr<UnitAttr>:$annotate_for_users
+  );
+  let results = (outs
+    AnyTorchTensorType:$result
+  );
+
+  let assemblyFormat = [{
+    $input `mesh` `=` $mesh_shape `split_axes` `=` $split_axes
+      (`annotate_for_users` $annotate_for_users^)? attr-dict
+      `:` qualified(type($input))
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Torch_OverwriteTensorContentsOp : Torch_Op<"overwrite.tensor.contents", [
     TypesMatchWith<"overwritten tensor type is corresponding !torch.tensor of value tensor type",
                    "value", "overwritten",

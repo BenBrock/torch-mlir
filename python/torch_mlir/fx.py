@@ -13,6 +13,10 @@ import torch
 import torch.export
 import torch.nn as nn
 from torch.export import ExportedProgram
+try:
+    from torch.distributed._tensor import DTensor as TorchDTensor
+except Exception:
+    TorchDTensor = None
 
 from .extras.fx_importer import FxImporter, FxImporterHooks
 from . import ir
@@ -120,10 +124,21 @@ def export_and_import(
             )
         else:
             prog = torch.export.export(f, args, kwargs)
+    dtensor_spec_by_name = {}
+    if TorchDTensor is not None:
+        for node in prog.graph.nodes:
+            val = node.meta.get("val")
+            if isinstance(val, TorchDTensor):
+                dtensor_spec_by_name[node.name] = val
     if decomposition_table is None:
         decomposition_table = get_decomposition_table()
     if decomposition_table:
         prog = prog.run_decompositions(decomposition_table)
+    if dtensor_spec_by_name:
+        for node in prog.graph.nodes:
+            spec = dtensor_spec_by_name.get(node.name)
+            if spec is not None:
+                node.meta["dtensor_spec"] = spec
     if enable_graph_printing:
         prog.graph_module.print_readable()
     if experimental_support_mutation:

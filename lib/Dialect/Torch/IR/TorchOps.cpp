@@ -3329,6 +3329,60 @@ void CopyToValueTensorOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// ShardOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult ShardOp::verify() {
+  auto tensorType = cast<BaseTensorType>(getInput().getType());
+  if (!tensorType.hasSizes())
+    return emitError() << "requires a ranked torch tensor type";
+
+  ArrayRef<int64_t> sizes = tensorType.getSizes();
+  int64_t rank = sizes.size();
+  auto splitAxesAttr = getSplitAxesAttr();
+  if (static_cast<int64_t>(splitAxesAttr.size()) != rank)
+    return emitError() << "split_axes size (" << splitAxesAttr.size()
+                       << ") does not match tensor rank (" << rank << ")";
+
+  auto meshShapeAttr = getMeshShapeAttr();
+  ArrayRef<int64_t> meshShape = meshShapeAttr.asArrayRef();
+  if (meshShape.empty())
+    return emitError() << "mesh_shape must be non-empty";
+  for (int64_t dim : meshShape) {
+    if (dim <= 0)
+      return emitError() << "mesh_shape dimensions must be > 0";
+  }
+
+  int64_t meshRank = meshShape.size();
+  llvm::SmallDenseSet<int64_t> seenAxes;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    auto axesAttr = dyn_cast<DenseI64ArrayAttr>(splitAxesAttr[dim]);
+    if (!axesAttr)
+      return emitError()
+             << "split_axes elements must be dense i64 array attributes";
+
+    ArrayRef<int64_t> axes = axesAttr.asArrayRef();
+    for (int64_t axis : axes) {
+      if (axis < 0 || axis >= meshRank)
+        return emitError() << "mesh axis " << axis
+                           << " is out of range for mesh rank " << meshRank;
+      if (!seenAxes.insert(axis).second)
+        return emitError() << "mesh axis " << axis
+                           << " is used by multiple tensor dimensions";
+    }
+
+    if (!axes.empty()) {
+      int64_t size = sizes[dim];
+      if (size == kUnknownSize)
+        return emitError() << "sharded dimension " << dim
+                           << " must have a static size";
+    }
+  }
+
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // ConstantNoneOp
 //===----------------------------------------------------------------------===//
 

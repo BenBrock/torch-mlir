@@ -17,6 +17,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Shard/IR/ShardDialect.h"
 #include "mlir/Dialect/SparseTensor/IR/SparseTensor.h"
 #include "mlir/Pass/Pass.h"
 #include "torch-mlir/Conversion/Passes.h"
@@ -54,6 +55,7 @@ public:
     registry.insert<cf::ControlFlowDialect>();
     registry.insert<scf::SCFDialect>();
     registry.insert<complex::ComplexDialect>();
+    registry.insert<shard::ShardDialect>();
     TorchConversion::getBackendTypeConversionDependentDialects(registry);
   }
 
@@ -63,7 +65,8 @@ public:
     target.addLegalDialect<
         linalg::LinalgDialect, func::FuncDialect, cf::ControlFlowDialect,
         math::MathDialect, scf::SCFDialect, sparse_tensor::SparseTensorDialect,
-        tensor::TensorDialect, arith::ArithDialect, complex::ComplexDialect>();
+        tensor::TensorDialect, arith::ArithDialect, complex::ComplexDialect,
+        shard::ShardDialect>();
     target.addLegalOp<TorchConversion::GetNextSeedOp>();
 
     TypeConverter typeConverter;
@@ -90,6 +93,8 @@ public:
         typeConverter, patterns, target);
     torch_to_linalg::populateTensorConstructorsPatternsAndLegality(
         typeConverter, patterns, target);
+    torch_to_linalg::populateShardingPatternsAndLegality(typeConverter, patterns,
+                                                         target);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
